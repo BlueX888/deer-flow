@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_left, bisect_right
 import json
 import logging
 import re
@@ -164,8 +165,6 @@ _CARD_TRUNCATION_MARKER = "\n\n... (truncated)"
 _CARD_CONTINUES_MARKER = "\n\n…"
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
-# A markdown image marker, rewritten for the card so Feishu never sees one.
-_MARKDOWN_IMAGE = re.compile(r"!\[(?P<alt>[^\]]*)\]\((?P<target>[^)\s]*)[^)]*\)")
 _FENCED_CODE = re.compile(r"(?ms)^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*\n.*?^[ \t]*(?P=fence)[ \t]*\r?$")
 # Both delimiters are complete backtick runs of the same length.
 _INLINE_CODE_SPAN = re.compile(r"(?<!`)(?P<ticks>`+)(?!`)[^\n]*?(?<!`)(?P=ticks)(?!`)")
@@ -173,15 +172,227 @@ _INLINE_CODE_SPAN = re.compile(r"(?<!`)(?P<ticks>`+)(?!`)[^\n]*?(?<!`)(?P=ticks)
 _UNCLOSED_FENCE = re.compile(r"(?m)^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*$")
 
 
-def _rewrite_outside_inline_code(chunk: str, rewrite: Callable[[str], str]) -> str:
-    """Apply *rewrite* to the parts of *chunk* that are not inline code spans."""
+def _is_escaped_marker(text: str, index: int) -> bool:
+    backslashes = 0
+    index -= 1
+    while index >= 0 and text[index] == "\\":
+        backslashes += 1
+        index -= 1
+    return backslashes % 2 == 1
+
+
+def _markdown_bracket_matches(text: str, code_spans: list[tuple[int, int]]) -> dict[int, int]:
+    """Map each balanced unescaped ``[`` outside code spans to its closing ``]``."""
+    matches: dict[int, int] = {}
+    stack: list[int] = []
+    span_index = 0
+    i = 0
+    while i < len(text):
+        while span_index < len(code_spans) and code_spans[span_index][1] <= i:
+            span_index += 1
+        if span_index < len(code_spans) and code_spans[span_index][0] == i:
+            i = code_spans[span_index][1]
+            span_index += 1
+            continue
+        char = text[i]
+        if char == "\\" and i + 1 < len(text):
+            i += 2
+            continue
+        if char == "[":
+            stack.append(i)
+        elif char == "]" and stack:
+            matches[stack.pop()] = i
+        i += 1
+    return matches
+
+
+def _markdown_paren_matches(text: str) -> dict[int, int]:
+    """Map each unescaped ``(`` to its matching ``)`` (empty if unmatched)."""
+    matches: dict[int, int] = {}
+    stack: list[int] = []
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char == "\\" and i + 1 < len(text):
+            i += 2
+            continue
+        if char == "(":
+            stack.append(i)
+        elif char == ")" and stack:
+            matches[stack.pop()] = i
+        i += 1
+    return matches
+
+
+def _markdown_unescaped_quotes(text: str) -> dict[str, list[int]]:
+    positions: dict[str, list[int]] = {'"': [], "'": []}
+    backslashes = 0
+    for index, char in enumerate(text):
+        if char == "\\":
+            backslashes += 1
+            continue
+        if char in positions and backslashes % 2 == 0:
+            positions[char].append(index)
+        backslashes = 0
+    return positions
+
+
+def _inline_code_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for match in _INLINE_CODE_SPAN.finditer(text):
+        if _is_escaped_marker(text, match.start()):
+            continue
+        spans.append((match.start(), match.end()))
+    return spans
+
+
+def _parse_markdown_image(
+    text: str,
+    start: int,
+    alt_end: int,
+    paren_matches: dict[int, int],
+    quote_positions: dict[str, list[int]],
+    limit: int,
+) -> tuple[str, str, int] | None:
+    """Return (alt, destination, end) for a CommonMark image with balanced *alt_end*."""
+    alt = text[start + 2 : alt_end]
+    if alt_end + 1 >= limit or text[alt_end + 1] != "(":
+        return None
+    i = alt_end + 2
+    while i < limit and text[i] in " \t\r\n":
+        i += 1
+
+    if i < limit and text[i] == "<":
+        dest_start = i
+        i += 1
+        while i < limit:
+            char = text[i]
+            if char == "\\" and i + 1 < limit:
+                i += 2
+                continue
+            if char in "<\r\n":
+                return None
+            if char == ">":
+                i += 1
+                break
+            i += 1
+        else:
+            return None
+        target = text[dest_start:i]
+    else:
+        dest_start = i
+        parens = 0
+        while i < limit:
+            char = text[i]
+            if char == "\\" and i + 1 < limit:
+                i += 2
+                continue
+            if char in " \t\r\n":
+                break
+            if char == "(":
+                if i not in paren_matches or paren_matches[i] >= limit:
+                    return None
+                parens += 1
+            elif char == ")":
+                if parens == 0:
+                    break
+                parens -= 1
+            i += 1
+        if parens != 0:
+            return None
+        target = text[dest_start:i]
+
+    j = i
+    while j < limit and text[j] in " \t\r\n":
+        j += 1
+    if j < limit and text[j] == ")":
+        return alt, target, j + 1
+    if j == i or j >= limit or text[j] not in "\"'(":
+        return None
+    opener = text[j]
+    if opener == "(":
+        close = paren_matches.get(j)
+        if close is None or close >= limit:
+            return None
+        j = close + 1
+    else:
+        quotes = quote_positions[opener]
+        quote_index = bisect_left(quotes, j + 1)
+        if quote_index >= len(quotes) or quotes[quote_index] >= limit:
+            return None
+        j = quotes[quote_index] + 1
+    while j < limit and text[j] in " \t\r\n":
+        j += 1
+    if j < limit and text[j] == ")":
+        return alt, target, j + 1
+    return None
+
+
+def _rewrite_markdown_images(chunk: str) -> str:
+    if "![" not in chunk:
+        return chunk
+    code_spans = _inline_code_spans(chunk)
+    code_span_ends = [end for _, end in code_spans]
+    bracket_matches = _markdown_bracket_matches(chunk, code_spans)
+    paren_matches = _markdown_paren_matches(chunk)
+    quote_positions = _markdown_unescaped_quotes(chunk)
+    close_parens = [index for index, char in enumerate(chunk) if char == ")"]
     out: list[str] = []
-    cursor = 0
-    for span in _INLINE_CODE_SPAN.finditer(chunk):
-        out.append(rewrite(chunk[cursor : span.start()]))
-        out.append(span.group(0))
-        cursor = span.end()
-    out.append(rewrite(chunk[cursor:]))
+    # Scan tasks process [region_start, region_end) in the original chunk;
+    # nested alt text is scanned as a sub-range with an explicit stack.
+    stack: list[tuple] = [("scan", 0, len(chunk), 0, 0, 0)]
+    while stack:
+        task = stack.pop()
+        if task[0] == "lit":
+            out.append(task[1])
+            continue
+        _, region_start, region_end, cursor, i, span_index = task
+        close_index = bisect_left(close_parens, region_end) - 1
+        last_close_paren = close_parens[close_index] if close_index >= 0 else -1
+        while True:
+            start = chunk.find("![", i, region_end)
+            if start < 0:
+                out.append(chunk[cursor:region_end])
+                break
+            while span_index < len(code_spans) and code_spans[span_index][1] <= start:
+                span_index += 1
+            if span_index < len(code_spans):
+                span_start, span_end = code_spans[span_index]
+                if region_start <= span_start and span_end <= region_end and span_start <= start < span_end:
+                    i = span_end
+                    continue
+            if _is_escaped_marker(chunk, start):
+                i = start + 2
+                continue
+            alt_end = bracket_matches.get(start + 1)
+            if alt_end is None or alt_end >= region_end or last_close_paren < start:
+                i = start + 2
+                continue
+            parsed = _parse_markdown_image(
+                chunk, start, alt_end, paren_matches, quote_positions, region_end
+            )
+            if parsed is None:
+                i = start + 2
+                continue
+            alt, target, end = parsed
+            prefix = chunk[cursor:start]
+            if prefix.endswith("!"):
+                # Keep a preceding literal "!" from re-forming an image marker.
+                prefix = prefix[:-1] + "! "
+            out.append(prefix)
+            out.append("[")
+            next_span = span_index
+            while next_span < len(code_spans) and code_spans[next_span][1] <= end:
+                next_span += 1
+            stack.append(("scan", region_start, region_end, end, end, next_span))
+            stack.append(("lit", f"]({target})"))
+            alt_start = start + 2
+            if chunk.find("![", alt_start, alt_end) >= 0:
+                alt_span_index = bisect_right(code_span_ends, alt_start)
+                stack.append(("scan", alt_start, alt_end, alt_start, alt_start, alt_span_index))
+            else:
+                stack.append(("lit", alt))
+            break
     return "".join(out)
 
 
@@ -199,13 +410,10 @@ def _card_markdown(text: str) -> str:
     if "![" not in text:
         return text
 
-    def as_link(chunk: str) -> str:
-        return _MARKDOWN_IMAGE.sub(lambda match: f"[{match.group('alt')}]({match.group('target')})", chunk)
-
     out: list[str] = []
     cursor = 0
     for fenced in _FENCED_CODE.finditer(text):
-        out.append(_rewrite_outside_inline_code(text[cursor : fenced.start()], as_link))
+        out.append(_rewrite_markdown_images(text[cursor : fenced.start()]))
         out.append(fenced.group(0))
         cursor = fenced.end()
 
@@ -214,7 +422,7 @@ def _card_markdown(text: str) -> str:
     # end; that content is code too, so what follows the opener stays literal.
     open_fence = _UNCLOSED_FENCE.search(tail)
     literal_from = open_fence.start() if open_fence else len(tail)
-    out.append(_rewrite_outside_inline_code(tail[:literal_from], as_link))
+    out.append(_rewrite_markdown_images(tail[:literal_from]))
     out.append(tail[literal_from:])
     return "".join(out)
 

@@ -17,7 +17,7 @@ import pytest
 from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody, PatchMessageRequest, PatchMessageRequestBody, ReplyMessageRequest, ReplyMessageRequestBody
 from lark_oapi.core.json import JSON
 
-from app.channels.feishu import FEISHU_CARD_MAX_BYTES, FEISHU_MAX_CARDS_PER_REPLY, FeishuChannel, _card_text_bytes, _split_card_text
+from app.channels.feishu import FEISHU_CARD_MAX_BYTES, FEISHU_MAX_CARDS_PER_REPLY, FeishuChannel, _card_markdown, _card_text_bytes, _split_card_text
 from app.channels.feishu_card_interaction import ClarificationCardRequest, build_button_card
 from app.channels.message_bus import MessageBus, OutboundMessage
 from app.channels.store import JsonChannelStore
@@ -236,11 +236,33 @@ async def test_reply_without_running_card_and_push_without_source_split_too(feis
         ("![a](k) and ![b](k2)", "[a](k) and [b](k2)", False),
         # A title inside the marker is not part of the link target Feishu gets.
         ('![a](https://x.io/a.png "title") tail', "[a](https://x.io/a.png) tail", False),
+        # CommonMark allows balanced/escaped brackets in alt text.
+        ("![chart [1]](https://x.io/a.png)", "[chart [1]](https://x.io/a.png)", False),
+        (r"![a\]b](https://x.io/a.png)", r"[a\]b](https://x.io/a.png)", False),
+        # Angle-bracket destinations may contain spaces and must be kept whole.
+        ("![alt](<https://x.io/my image.png>)", "[alt](<https://x.io/my image.png>)", False),
+        ("![alt [x]](<https://x.io/a b.png>)", "[alt [x]](<https://x.io/a b.png>)", False),
+        ('![alt](<https://x.io/a b.png> "title") tail', "[alt](<https://x.io/a b.png>) tail", False),
+        # Parentheses in an unquoted destination are balanced, not a link end.
+        ("![alt](https://x.io/a(b).png)", "[alt](https://x.io/a(b).png)", False),
+        # An escaped marker is literal text, not an image.
+        (r"\![alt](https://x.io/a.png)", r"\![alt](https://x.io/a.png)", True),
+        # A preceding literal "!" must not re-form an image marker.
+        ("!![a](https://x.io/a.png)", "! [a](https://x.io/a.png)", False),
+        ("!!![a](https://x.io/a.png)", "!! [a](https://x.io/a.png)", False),
+        # Nested images in alt text are flattened to links too.
+        ("![a ![b](https://x.io/b.png)](https://x.io/a.png)", "[a [b](https://x.io/b.png)](https://x.io/a.png)", False),
+        # Inline code inside alt/destination does not make the image unrewritable.
+        ("![a `b`](https://x.io/a.png)", "[a `b`](https://x.io/a.png)", False),
+        ("![a](https://x.io/a`b`.png)", "[a](https://x.io/a`b`.png)", False),
+        # An escaped backtick must not open a code span across the alt boundary.
+        (r"![a \`![b](c)](u)`", r"[a \`[b](c)](u)`", False),
         # Text without an image marker is untouched.
         ("plain answer", "plain answer", False),
         # Code renders literally in a card, so the shown source must not change.
         ("inline `![a](b)` keeps its marker", "inline `![a](b)` keeps its marker", True),
         ("example ``![a](b)`` and ![c](d)", "example ``![a](b)`` and [c](d)", True),
+        ("inline `![chart [1]](https://x.io/a.png)` stays", "inline `![chart [1]](https://x.io/a.png)` stays", True),
         ("example ``use ` before ![a](b)`` and ![c](d)", "example ``use ` before ![a](b)`` and [c](d)", True),
         ("unclosed `` before ![c](d)", "unclosed `` before [c](d)", False),
         ("```\n![a](b)\n```", "```\n![a](b)\n```", True),
@@ -256,6 +278,28 @@ async def test_card_content_never_sends_a_markdown_image_feishu_cannot_resolve(t
     assert rendered == expected
     # An unrendered marker inside code is literal text, not an image element.
     assert ("![" in rendered) is keeps_its_marker
+
+
+async def test_card_markdown_rewrites_deeply_nested_images_without_recursion():
+    text = "![" * 1000 + "a" + "]()" * 1000
+
+    rendered = _card_markdown(text)
+
+    assert "![" not in rendered
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "![](" * 6144 + ")",
+        "![a](" * 4915 + ")",
+        "![a](u (" * 3000 + ")",
+        '![a](u "' * 3000 + ")",
+        "![" * 12000,
+    ],
+)
+async def test_card_markdown_handles_malformed_image_scans(text: str):
+    assert isinstance(_card_markdown(text), str)
 
 
 async def test_clarification_button_card_rewrites_an_image_in_the_question():
